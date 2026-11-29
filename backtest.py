@@ -1,94 +1,208 @@
 """
-ADA 전략 탐색 백테스트 (OKX 무기한 선물 1h, ccxt)
+선물 포지셔닝 데이터 전략 탐색 백테스트 (바이낸스 USDT-M 선물 공개 데이터)
 
-목표 조건 (앞 기간·뒤 기간 각각 만족해야 통과)
-  · 승률 60% 이상
-  · 수수료 포함 PF(총이익/총손실) 1 초과
-  · 하루 평균 1회 이상 거래
-  · 롱·숏 모두 진입 (각각 전체의 20% 이상)
+데이터 (data.binance.vision, 키 없이 받는 정적 파일)
+  · 1h 캔들 (선물)
+  · 5분 지표 → 1h로 변환: 미결제약정(OI), 전체 계정 롱숏 비율, 상위 트레이더 롱숏 비율,
+    테이커 매수/매도 거래량 비율
+  · 펀딩비 (8시간)
+  ※ 지표 데이터는 2021년 말부터 있어서, 지표가 생긴 뒤 30일부터 테스트합니다.
 
-여러 코인(기본 ADA·SOL·ETH)에 같은 설정을 동시에 적용 → 거래 빈도는 코인 합계로 계산
-승률 기준 60%와 55% 결과를 모두 보여줍니다.
+진입 계열 (모두 롱·숏 양방향)
+  ① 군중 역추세   : 전체 계정 롱숏 비율이 30일 평균보다 극단적으로 쏠리면 반대로
+  ② 고래 동조     : 상위 트레이더 롱숏 비율이 극단적으로 쏠리면 같은 방향으로
+  ③ 펀딩 역추세   : 펀딩비가 30일 기준 극단이면 반대로
+  ④ 청산 소진     : 4시간 동안 크게 움직였는데 OI가 줄었다 = 강제청산으로 털림 → 반대로
+  ⑤ OI 동반 추세  : 추세 방향으로 움직이면서 OI가 늘었다 = 새 포지션 유입 → 같은 방향으로
+  ⑥ 테이커 흐름   : 시장가 매수(매도)가 30일 기준 극단 + 추세 방향 → 같은 방향으로
+  ⑦ 돌파+필터     : 48h 돌파·BTC 동조에, 군중·펀딩이 같은 방향으로 과열이면 진입 안 함
+청산: 익절 TP×ATR (지정가), 손절 SL×ATR (최소 0.3%), 시간청산. 같은 봉에서 둘 다 닿으면 손절.
 
-진입 방식 (모두 롱·숏 양방향)
-  ① 눌림목  : 4h·1h 추세 방향으로, 1h 저가(고가)가 EMA20 - k×ATR (EMA20 + k×ATR)까지 내려오면(올라오면)
-              시장가(종가) 진입
-  ①' 눌림목 지정가: 직전 봉 기준 EMA20 - k×ATR에 지정가를 걸어두고, 가격이 0.05% 이상 뚫으면 체결
-              (Maker 수수료, 체결된 봉에서 손절가를 건드렸으면 손절 처리)
-  ② 평균회귀: 볼린저밴드 밖으로 마감 + RSI 과매도/과매수면 반대로 (ADX로 횡보장만 고르는 옵션)
-  ③ 돌파    : 4h·1h 추세 방향으로 최근 N시간 고점(저점) 돌파
-청산: 익절 TP×ATR (지정가), 손절 SL×ATR (최소 0.3%), 시간청산
-      같은 봉에서 익절·손절 둘 다 닿으면 손절로 처리 (보수적)
-
-앞 기간(2021~2024)으로 고르고, 뒤 기간(2025~)에서도 조건을 지키는지 확인합니다.
+통과 조건 (앞 기간·뒤 기간 각각): 승률 60% 또는 55% 이상 · PF > 1 · 하루 1회 이상(코인 합계) · 롱숏 각 20% 이상
 
 환경변수 (선택)
-  DAYS=1825  COINS=ADA,SOL,ETH  RISK=0.02  SPLIT=2025-01-01
+  DAYS=1825  COINS=ADA,SOL  RISK=0.02  SPLIT=2025-01-01
   FEE_MAKER=0.0002  FEE_TAKER=0.0005
   TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID
 """
+import io
 import itertools
 import os
 import time
+import urllib.error
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 
-import ccxt
 import numpy as np
 import pandas as pd
 import requests
 from numpy.lib.stride_tricks import sliding_window_view
 
 DAYS = int(os.environ.get("DAYS", "1825"))
-COINS = [c.strip().upper() for c in os.environ.get("COINS", "ADA,SOL,ETH").split(",") if c.strip()]
+COINS = [c.strip().upper() for c in os.environ.get("COINS", "ADA,SOL").split(",") if c.strip()]
 REF = "BTC"
 RISK = float(os.environ.get("RISK", "0.02"))
 SPLIT = pd.Timestamp(os.environ.get("SPLIT", "2025-01-01"))
-SPLIT_MS = int((SPLIT - pd.Timestamp("1970-01-01")) // pd.Timedelta(milliseconds=1))  # 시간대 비교 없이 숫자로
+SPLIT_MS = int((SPLIT - pd.Timestamp("1970-01-01")) // pd.Timedelta(milliseconds=1))
 FEE_MAKER = float(os.environ.get("FEE_MAKER", "0.0002"))
 FEE_TAKER = float(os.environ.get("FEE_TAKER", "0.0005"))
 
 WIN_LEVELS = (60.0, 55.0)
 MIN_PF, MIN_PER_DAY, MIN_SIDE = 1.0, 1.0, 0.20
-LIMIT_PEN = 0.0005  # 지정가 체결로 인정할 관통 폭
+LIMIT_PEN = 0.0005
 MIN_SL = 0.003
 WARMUP = 24 * 60
 MAX_HOLD = 48
+ZWIN = 24 * 30  # z-점수 기준 30일
 
 TP_LIST = [0.5, 0.75, 1.0, 1.5, 2.0]
 SL_LIST = [1.0, 1.5, 2.0, 2.5]
 HOLD_LIST = [12, 24, 48]
 
 H1 = 3600_000
+BASE = "https://data.binance.vision/data/futures/um"
 
 
 # ═══════════════════════════ 데이터 ═══════════════════════════
-def fetch_ohlcv(exchange, symbol, days):
-    since = exchange.milliseconds() - (days + 60) * 24 * H1
-    rows_all = []
-    while True:
-        rows = None
-        for attempt in range(5):
-            try:
-                rows = exchange.fetch_ohlcv(symbol, timeframe="1h", since=since, limit=100)
-                break
-            except (ccxt.NetworkError, ccxt.ExchangeError) as e:
-                if attempt == 4:
-                    raise
-                print(f"  {symbol} 재시도 {attempt + 1}: {e}")
-                time.sleep(2 * (attempt + 1))
-        if not rows:
-            break
-        rows_all.extend(rows)
-        if rows[-1][0] <= since or len(rows) < 100:
-            break
-        since = rows[-1][0] + H1
-        time.sleep(0.12)
-    if not rows_all:
-        raise RuntimeError(f"{symbol}: OKX에서 받은 데이터가 없어요")
-    df = pd.DataFrame(rows_all, columns=["ts", "open", "high", "low", "close", "volume"])
-    df = df.drop_duplicates("ts").sort_values("ts")
-    df = df[df["ts"] + H1 <= exchange.milliseconds()].reset_index(drop=True)
+def download(url):
+    """zip 파일 내용(bytes). 없으면 None"""
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "bt/1.0"}),
+                                        timeout=60) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            time.sleep(1 + attempt * 2)
+        except Exception:
+            time.sleep(1 + attempt * 2)
+    return None
+
+
+def read_zip_csv(b):
+    """헤더가 있든 없든 CSV를 DataFrame으로"""
+    z = zipfile.ZipFile(io.BytesIO(b))
+    raw = z.open(z.namelist()[0]).read()
+    first = raw.split(b"\n", 1)[0].decode(errors="ignore")
+    has_header = not first.split(",")[0].strip().lstrip("-").replace(".", "").isdigit()
+    return pd.read_csv(io.BytesIO(raw), header=0 if has_header else None)
+
+
+def months_and_days(start, end):
+    """시작~끝 사이의 완전한 달 목록과, 이번 달(월 파일이 아직 없는) 날짜 목록"""
+    months, d = [], date(start.year, start.month, 1)
+    this_month = date(end.year, end.month, 1)
+    while d < this_month:
+        months.append(d)
+        d = date(d.year + (d.month == 12), d.month % 12 + 1, 1)
+    days = [this_month + timedelta(n) for n in range((end - this_month).days)]
+    return months, days
+
+
+def fetch_many(urls):
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        return list(ex.map(download, urls))
+
+
+def norm_ts(x):
+    x = pd.to_numeric(x, errors="coerce")
+    return np.where(x > 10 ** 14, x // 1000, x)
+
+
+def load_klines(sym, start, end):
+    months, days = months_and_days(start, end)
+    urls = [f"{BASE}/monthly/klines/{sym}/1h/{sym}-1h-{m:%Y-%m}.zip" for m in months]
+    urls += [f"{BASE}/daily/klines/{sym}/1h/{sym}-1h-{d:%Y-%m-%d}.zip" for d in days]
+    frames = []
+    for b in fetch_many(urls):
+        if b:
+            f = read_zip_csv(b).iloc[:, :6]
+            f.columns = ["ts", "open", "high", "low", "close", "volume"]
+            frames.append(f)
+    if not frames:
+        raise RuntimeError(f"{sym} 캔들을 받지 못했어요")
+    df = pd.concat(frames)
+    df["ts"] = norm_ts(df["ts"])
+    df = df.dropna().astype(float).astype({"ts": np.int64}).drop_duplicates("ts").sort_values("ts")
+    df = df.reset_index(drop=True)
     df["dt"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
-    print(f"{symbol}: {len(df)}봉 ({df['dt'].iloc[0]:%Y-%m-%d} ~ {df['dt'].iloc[-1]:%Y-%m-%d})")
+    print(f"{sym} 캔들: {len(df)}봉 ({df['dt'].iloc[0]:%Y-%m-%d} ~ {df['dt'].iloc[-1]:%Y-%m-%d})")
+    return df
+
+
+def load_metrics(sym, start, end):
+    """5분 지표 → 1h봉 마감 시점 값 (일별 파일)"""
+    days = [start + timedelta(n) for n in range((end - start).days)]
+    urls = [f"{BASE}/daily/metrics/{sym}/{sym}-metrics-{d:%Y-%m-%d}.zip" for d in days]
+    frames = [read_zip_csv(b) for b in fetch_many(urls) if b]
+    if not frames:
+        print(f"{sym} 지표: 없음")
+        return None
+    m = pd.concat(frames)
+    m["t"] = pd.to_datetime(m["create_time"], utc=True)
+    cols = ["sum_open_interest", "count_long_short_ratio",
+            "sum_toptrader_long_short_ratio", "sum_taker_long_short_vol_ratio"]
+    for c in cols:
+        m[c] = pd.to_numeric(m[c], errors="coerce")
+    # 시각 T의 스냅샷은 [T-1h, T) 봉이 마감될 때 알 수 있는 값
+    m["bar"] = (m["t"] - pd.Timedelta(microseconds=1)).dt.floor("h")
+    g = m.sort_values("t").groupby("bar")
+    h = pd.DataFrame({"oi": g["sum_open_interest"].last(),
+                      "ls": g["count_long_short_ratio"].last(),
+                      "top": g["sum_toptrader_long_short_ratio"].last(),
+                      "taker": g["sum_taker_long_short_vol_ratio"].mean()})
+    print(f"{sym} 지표: {len(h)}시간 ({h.index[0]:%Y-%m-%d} ~ {h.index[-1]:%Y-%m-%d})")
+    # 판다스 버전과 무관하게 맞추려고 밀리초 숫자 키로
+    h.index = ((h.index - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta(milliseconds=1)).astype(np.int64)
+    return h
+
+
+def load_funding(sym, start, end):
+    months, _ = months_and_days(start, end)
+    urls = [f"{BASE}/monthly/fundingRate/{sym}/{sym}-fundingRate-{m:%Y-%m}.zip" for m in months]
+    frames = [read_zip_csv(b) for b in fetch_many(urls) if b]
+    if not frames:
+        print(f"{sym} 펀딩비: 없음")
+        return None
+    f = pd.concat(frames)
+    tcol = "calc_time" if "calc_time" in f else f.columns[0]
+    rcol = "last_funding_rate" if "last_funding_rate" in f else f.columns[-1]
+    out = pd.DataFrame({"t": norm_ts(f[tcol]), "funding": pd.to_numeric(f[rcol], errors="coerce")}).dropna()
+    out["t"] = out["t"].astype(np.int64)
+    out = out.sort_values("t").drop_duplicates("t").reset_index(drop=True)
+    d0, d1 = (pd.to_datetime(out["t"].iloc[k], unit="ms") for k in (0, -1))
+    print(f"{sym} 펀딩비: {len(out)}회 ({d0:%Y-%m-%d} ~ {d1:%Y-%m-%d})")
+    return out
+
+
+def zscore(s, n=ZWIN):
+    return (s - s.rolling(n, min_periods=n // 2).mean()) / s.rolling(n, min_periods=n // 2).std()
+
+
+def add_flow(df, metrics, funding):
+    """포지셔닝 지표를 1h봉에 붙임 (각 봉 마감 시점까지 알려진 값만)"""
+    if metrics is not None:
+        df = df.merge(metrics, left_on="ts", right_index=True, how="left")
+        df[["oi", "ls", "top"]] = df[["oi", "ls", "top"]].ffill(limit=3)
+    else:
+        for c in ("oi", "ls", "top", "taker"):
+            df[c] = np.nan
+    df["oi4"] = df["oi"] / df["oi"].shift(4) - 1
+    df["ls_z"] = zscore(np.log(df["ls"]))
+    df["top_z"] = zscore(np.log(df["top"]))
+    df["tk_z"] = zscore(np.log(df["taker"]).rolling(4).mean())
+    if funding is not None:
+        close_t = (df["ts"] + H1).astype(np.int64)  # 봉 마감 시각까지 정산된 펀딩비
+        f = pd.merge_asof(pd.DataFrame({"k": close_t}), funding.rename(columns={"t": "k"}),
+                          on="k", direction="backward", tolerance=24 * H1)  # 하루 넘게 지난 값은 안 씀
+        df["funding"] = f["funding"].to_numpy()
+    else:
+        df["funding"] = np.nan
+    df["fund_z"] = zscore(df["funding"])
+    df["move4"] = (df["close"] - df["close"].shift(4)) / df["atr"]
     return df
 
 
@@ -133,56 +247,7 @@ def add_4h(df, src, prefix):
     return df
 
 
-# ═══════════════════════════ 진입 신호 ═══════════════════════════
-def entry_signals(df):
-    """{이름: (방향 배열 +1/-1/0, 진입가 배열 NaN=종가 시장가)}"""
-    up = (df["c4"] > df["e504"]) & (df["e20"] > df["e50"])
-    dn = (df["c4"] < df["e504"]) & (df["e20"] < df["e50"])
-    bup, bdn = df["bc4"] > df["be504"], df["bc4"] < df["be504"]
-    bull, bear = df["close"] > df["open"], df["close"] < df["open"]
-    out = {}
-
-    for k, candle, btc in itertools.product((0.0, 0.5, 1.0), (False, True), (False, True)):
-        L = up & (df["low"] <= df["e20"] - k * df["atr"])
-        S = dn & (df["high"] >= df["e20"] + k * df["atr"])
-        if candle:
-            L, S = L & bull, S & bear
-        if btc:
-            L, S = L & bup, S & bdn
-        name = f"눌림목 k{k}" + (" 캔들확인" if candle else "") + (" BTC동조" if btc else "")
-        out[name] = (combine(L, S), None)
-
-    for adx, rsi_lo, band in itertools.product((None, 20, 25), (30, 35), (2.0, 2.5)):
-        L = (df["close"] < df[f"bb_lo{band}"]) & (df["rsi"] < rsi_lo)
-        S = (df["close"] > df[f"bb_up{band}"]) & (df["rsi"] > 100 - rsi_lo)
-        if adx:
-            L, S = L & (df["adx"] < adx), S & (df["adx"] < adx)
-        name = f"평균회귀 BB{band} RSI{rsi_lo}/{100 - rsi_lo}" + (f" ADX<{adx}" if adx else "")
-        out[name] = (combine(L, S), None)
-
-    for n, btc in itertools.product((24, 48), (False, True)):
-        L = up & (df["close"] > df[f"hh{n}"])
-        S = dn & (df["close"] < df[f"ll{n}"])
-        if btc:
-            L, S = L & bup, S & bdn
-        out[f"돌파 {n}h" + (" BTC동조" if btc else "")] = (combine(L, S), None)
-
-    # 눌림목 지정가: 직전 봉에서 계산한 가격에 주문 → 이번 봉에서 체결 여부 판단
-    o, h, l = df["open"], df["high"], df["low"]
-    for k, btc in itertools.product((0.0, 0.5, 1.0), (False, True)):
-        lvl_l = (df["e20"] - k * df["atr"]).shift(1)
-        lvl_s = (df["e20"] + k * df["atr"]).shift(1)
-        Lc, Sc = up.shift(1, fill_value=False), dn.shift(1, fill_value=False)
-        if btc:
-            Lc, Sc = Lc & bup.shift(1, fill_value=False), Sc & bdn.shift(1, fill_value=False)
-        L = Lc & (l <= lvl_l * (1 - LIMIT_PEN))
-        S = Sc & (h >= lvl_s * (1 + LIMIT_PEN))
-        d = combine(L, S)
-        px = np.where(d > 0, np.minimum(o, lvl_l), np.where(d < 0, np.maximum(o, lvl_s), np.nan))
-        out[f"눌림목지정가 k{k}" + (" BTC동조" if btc else "")] = (d, px.astype(float))
-    return out
-
-
+# ═══════════════════════════ 신호 공통 ═══════════════════════════
 def combine(L, S):
     L, S = L.fillna(False).to_numpy(dtype=bool), S.fillna(False).to_numpy(dtype=bool)
     return np.where(L & ~S, 1, np.where(S & ~L, -1, 0)).astype(np.int8)
@@ -258,7 +323,7 @@ def passes(s, min_win):
             and s["long"] >= MIN_SIDE and s["short"] >= MIN_SIDE)
 
 
-# ═══════════════════════════ 메인 ═══════════════════════════
+# ═══════════════════════════ 출력 ═══════════════════════════
 def send_telegram(text):
     token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
@@ -280,17 +345,6 @@ def line(rank, row):
             f"   {coins}")
 
 
-def prepare(df, ref):
-    df = add_features(df.copy())
-    df = add_4h(df, df, "a")
-    df["c4"], df["e504"] = df.pop("ac"), df.pop("ae50")
-    df = add_4h(df, ref, "b")
-    df["bc4"], df["be504"] = df.pop("bc"), df.pop("be50")
-    pad = lambda x: np.concatenate([x, np.full(MAX_HOLD, np.nan)])
-    win = tuple(sliding_window_view(pad(df[k].to_numpy(dtype=float)[1:]), MAX_HOLD) for k in ("high", "low", "close"))
-    return df, win
-
-
 def combine_trades(parts):
     """코인별 거래를 합쳐 청산 순서로 정렬. parts: {코인: (i, exit, dir, R, why)}"""
     if not parts:
@@ -301,28 +355,116 @@ def combine_trades(parts):
     return [c[order] for c in cols] + [cid[order]]
 
 
+# ═══════════════════════════ 진입 신호 ═══════════════════════════
+def entry_signals(df):
+    """{이름: (방향 배열, None=종가 시장가)}"""
+    up = (df["c4"] > df["e504"]) & (df["e20"] > df["e50"])
+    dn = (df["c4"] < df["e504"]) & (df["e20"] < df["e50"])
+    bup, bdn = df["bc4"] > df["be504"], df["bc4"] < df["be504"]
+    bull, bear = df["close"] > df["open"], df["close"] < df["open"]
+    out = {}
+
+    def add(name, L, S):
+        out[name] = (combine(L, S), None)
+
+    # ① 군중 역추세 / ② 고래 동조
+    for z, candle in itertools.product((1.5, 2.0), (False, True)):
+        L, S = df["ls_z"] < -z, df["ls_z"] > z
+        if candle:
+            L, S = L & bull, S & bear
+        add(f"군중역추세 z{z}" + (" 캔들확인" if candle else ""), L, S)
+    for z in (1.5, 2.0):
+        add(f"고래동조 z{z}", df["top_z"] > z, df["top_z"] < -z)
+
+    # ③ 펀딩 역추세
+    for z, candle in itertools.product((1.5, 2.0, 2.5), (False, True)):
+        L, S = df["fund_z"] < -z, df["fund_z"] > z
+        if candle:
+            L, S = L & bull, S & bear
+        add(f"펀딩역추세 z{z}" + (" 캔들확인" if candle else ""), L, S)
+
+    # ④ 청산 소진: 4h에 mk ATR 이상 움직였는데 OI가 oik 이상 줄었으면 반대로
+    for mk, oik, candle in itertools.product((2.0, 3.0), (0.01, 0.02), (False, True)):
+        flush = df["oi4"] < -oik
+        L, S = flush & (df["move4"] < -mk), flush & (df["move4"] > mk)
+        if candle:
+            L, S = L & bull, S & bear
+        add(f"청산소진 {mk}ATR OI-{oik * 100:.0f}%" + (" 캔들확인" if candle else ""), L, S)
+
+    # ⑤ OI 동반 추세
+    for oik, btc in itertools.product((0.01, 0.02), (False, True)):
+        build = df["oi4"] > oik
+        L, S = up & build & (df["move4"] > 1), dn & build & (df["move4"] < -1)
+        if btc:
+            L, S = L & bup, S & bdn
+        add(f"OI동반추세 OI+{oik * 100:.0f}%" + (" BTC동조" if btc else ""), L, S)
+
+    # ⑥ 테이커 흐름
+    for z in (1.5, 2.0):
+        add(f"테이커흐름 z{z}", up & (df["tk_z"] > z), dn & (df["tk_z"] < -z))
+
+    # ⑦ 돌파 + 과열 필터
+    L0 = up & bup & (df["close"] > df["hh48"])
+    S0 = dn & bdn & (df["close"] < df["ll48"])
+    add("돌파48h BTC동조 +군중필터", L0 & (df["ls_z"] < 1), S0 & (df["ls_z"] > -1))
+    add("돌파48h BTC동조 +펀딩필터", L0 & (df["fund_z"] < 1), S0 & (df["fund_z"] > -1))
+    add("돌파48h BTC동조 (필터없음·비교용)", L0, S0)
+    return out
+
+
+def prepare(df, ref, metrics, funding):
+    df = add_features(df.copy())
+    df = add_4h(df, df, "a")
+    df["c4"], df["e504"] = df.pop("ac"), df.pop("ae50")
+    df = add_4h(df, ref, "b")
+    df["bc4"], df["be504"] = df.pop("bc"), df.pop("be50")
+    df = add_flow(df, metrics, funding)
+    pad = lambda x: np.concatenate([x, np.full(MAX_HOLD, np.nan)])
+    win = tuple(sliding_window_view(pad(df[k].to_numpy(dtype=float)[1:]), MAX_HOLD) for k in ("high", "low", "close"))
+    return df, win
+
+
+# ═══════════════════════════ 메인 ═══════════════════════════
 def main():
     t0 = time.time()
-    ex = ccxt.okx({"enableRateLimit": True})
-    raw = {c: fetch_ohlcv(ex, f"{c}/USDT:USDT", DAYS) for c in dict.fromkeys(COINS + [REF])}
-    common = set.intersection(*(set(v["dt"]) for v in raw.values()))
-    raw = {c: v[v["dt"].isin(common)].reset_index(drop=True) for c, v in raw.items()}
+    end = date.today()
+    start = end - timedelta(DAYS + 60)
+
+    raw, met, fund = {}, {}, {}
+    for c in dict.fromkeys(COINS + [REF]):
+        sym = f"{c}USDT"
+        raw[c] = load_klines(sym, start, end)
+        if c in COINS:
+            met[c] = load_metrics(sym, start, end)
+            fund[c] = load_funding(sym, start, end)
+
+    common = set.intersection(*(set(v["ts"]) for v in raw.values()))
+    raw = {c: v[v["ts"].isin(common)].reset_index(drop=True) for c, v in raw.items()}
     n = len(raw[REF])
     print(f"공통 구간: {n}봉")
     if n <= WARMUP + MAX_HOLD + 100:
-        raise RuntimeError("데이터 부족: 공통 구간이 " + str(n) + "봉뿐이에요 ("
-                           + ", ".join(f"{c} {len(v)}봉" for c, v in raw.items()) + ")")
+        raise RuntimeError("데이터 부족: 공통 구간이 " + str(n) + "봉뿐이에요")
 
     print("지표 계산 중...")
-    prep = {c: prepare(raw[c], raw[REF]) for c in COINS}
-    sigs = {c: entry_signals(prep[c][0]) for c in COINS}
+    prep = {c: prepare(raw[c], raw[REF], met[c], fund[c]) for c in COINS}
+
+    # 포지셔닝 지표의 z-점수가 모든 코인에서 계산되기 시작한 시점부터 테스트
+    first = max(int(np.argmax(prep[c][0]["ls_z"].notna().to_numpy())) if prep[c][0]["ls_z"].notna().any()
+                else 0 for c in COINS)
+    start_i = max(WARMUP, first)
+    sigs = {}
+    for c in COINS:
+        s = entry_signals(prep[c][0])
+        for k, (d, lim) in s.items():
+            d[:start_i] = 0
+        sigs[c] = s
     names = list(sigs[COINS[0]])
 
     dts = raw[REF]["dt"]
     valid_to = n - MAX_HOLD - 1
     split_i = int((raw[REF]["ts"].to_numpy() < SPLIT_MS).sum())
-    days_all = (dts.iloc[valid_to] - dts.iloc[WARMUP]).total_seconds() / 86400
-    days_is = (dts.iloc[min(split_i, valid_to)] - dts.iloc[WARMUP]).total_seconds() / 86400
+    days_all = (dts.iloc[valid_to] - dts.iloc[start_i]).total_seconds() / 86400
+    days_is = max((dts.iloc[min(max(split_i, start_i), valid_to)] - dts.iloc[start_i]).total_seconds() / 86400, 1)
     days_oos = max(days_all - days_is, 1)
 
     print(f"설정 {len(names) * len(TP_LIST) * len(SL_LIST) * len(HOLD_LIST):,}개 × 코인 {len(COINS)}개 계산 중...")
@@ -343,8 +485,9 @@ def main():
             for w in WIN_LEVELS:
                 row[f"pass{w:.0f}"] = passes(row["is"], w) and passes(row["oos"], w)
             rows.append(row)
+    if not rows:
+        raise RuntimeError("신호가 하나도 없어요 (지표 데이터를 확인해 주세요)")
 
-    # 전체 결과 CSV
     flat = []
     for r in rows:
         f = {"진입": r["entry"], "TP_ATR": r["tp"], "SL_ATR": r["sl"], "최대보유h": r["hold"]}
@@ -358,8 +501,9 @@ def main():
     pd.DataFrame(flat).to_csv("grid_results.csv", index=False, encoding="utf-8-sig")
 
     score = lambda r: min(r["is"]["pf"], r["oos"]["pf"])
-    period = f"{dts.iloc[WARMUP]:%Y-%m-%d} ~ {dts.iloc[valid_to]:%Y-%m-%d}"
-    L = [f"🧪 {'·'.join(COINS)} 전략 탐색 · {len(rows):,}개 설정 ({period})",
+    period = f"{dts.iloc[start_i]:%Y-%m-%d} ~ {dts.iloc[valid_to]:%Y-%m-%d}"
+    L = [f"🧪 포지셔닝 전략 탐색 · {'·'.join(COINS)} · {len(rows):,}개 설정 ({period})",
+         f"데이터: 바이낸스 선물 (OI·롱숏비율·테이커·펀딩)",
          f"조건: 승률≥60% 또는 55% · PF>{MIN_PF} · 하루≥{MIN_PER_DAY}회(코인 합계) · 롱숏 각 ≥{MIN_SIDE * 100:.0f}%",
          f"앞 기간 ~{SPLIT:%Y-%m-%d} / 뒤 기간 {SPLIT:%Y-%m-%d}~ 둘 다 만족해야 통과",
          f"수수료 M {FEE_MAKER * 100:.2f}% / T {FEE_TAKER * 100:.2f}% · 거래당 위험 {RISK * 100:.0f}% 단리"]
@@ -371,8 +515,8 @@ def main():
                          and not any(r[f"pass{x:.0f}"] for x in higher)], key=score, reverse=True)
         L.append("")
         if passed:
-            L.append(f"✅ 승률 {w:.0f}% 기준 통과 {len(passed)}개" + (f" ({max(WIN_LEVELS):.0f}% 미만만)" if w < max(WIN_LEVELS) else "")
-                     + " · 앞·뒤 중 낮은 PF 순")
+            L.append(f"✅ 승률 {w:.0f}% 기준 통과 {len(passed)}개"
+                     + (f" ({max(WIN_LEVELS):.0f}% 미만만)" if w < max(WIN_LEVELS) else "") + " · 앞·뒤 중 낮은 PF 순")
             for k, r in enumerate(passed[:5], 1):
                 L.append(line(k, r))
             shown += passed[:5]
@@ -394,11 +538,20 @@ def main():
             L.append(line(k, r))
         shown += top
 
-    best_pf = max(rows, key=score)
-    if best_pf not in shown:
-        L += ["", "📌 조건 무시하고 PF 최고 설정", line("★", best_pf)]
+    # 빈도 무시하고 계열별 최고 PF (어떤 데이터에 우위가 있는지 보기 위해)
+    L += ["", "📊 계열별 최고 (빈도 무시, 거래 200회 이상, 앞·뒤 중 낮은 PF)"]
+    fam = {}
+    for r in rows:
+        if r["all"]["n"] < 200:
+            continue
+        k = r["entry"].split()[0]
+        if k not in fam or score(r) > score(fam[k]):
+            fam[k] = r
+    for k, r in sorted(fam.items(), key=lambda x: -score(x[1])):
+        t = r["all"]
+        L.append(f"· {r['entry']} TP{r['tp']}/SL{r['sl']}/{r['hold']}h → PF 앞{r['is']['pf']:.2f} 뒤{r['oos']['pf']:.2f}"
+                 f" · 승률 {t['win']:.0f}% · {t['per_day']:.2f}/일")
 
-    # 1위 설정의 거래 내역
     if shown:
         r = shown[0]
         parts = {c: evaluate(prep[c][0], *sigs[c][r["entry"]], *prep[c][1], valid_to).get((r["tp"], r["sl"], r["hold"]))
@@ -414,7 +567,7 @@ def main():
                           "사유": np.array(["손절", "익절", "시간"])[why], "R": np.round(R, 3)}
                          ).to_csv("best_trades.csv", index=False, encoding="utf-8-sig")
 
-    L += ["", f"⏱ {time.time() - t0:.0f}초 · 펀딩비 미반영 · 과거 성적은 미래를 보장하지 않아요"]
+    L += ["", f"⏱ {time.time() - t0:.0f}초 · 펀딩비 비용 미반영 · 과거 성적은 미래를 보장하지 않아요"]
     msg = "\n".join(L)
     print(msg)
     send_telegram(msg)
@@ -424,7 +577,7 @@ if __name__ == "__main__":
     import traceback
     try:
         main()
-    except BaseException as e:  # 실패 원인을 텔레그램으로 바로 받기
+    except BaseException as e:
         tb = traceback.format_exc()
         print(tb)
         send_telegram(f"⚠️ 백테스트 실패\n{type(e).__name__}: {e}\n\n{tb[-2500:]}")
