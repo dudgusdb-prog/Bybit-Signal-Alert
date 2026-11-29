@@ -35,7 +35,8 @@ DAYS = int(os.environ.get("DAYS", "1825"))
 COIN = os.environ.get("COIN", "ADA").upper()
 REF = "BTC"
 RISK = float(os.environ.get("RISK", "0.02"))
-SPLIT = pd.Timestamp(os.environ.get("SPLIT", "2025-01-01"), tz="UTC")
+SPLIT = pd.Timestamp(os.environ.get("SPLIT", "2025-01-01"))
+SPLIT_MS = int((SPLIT - pd.Timestamp("1970-01-01")) // pd.Timedelta(milliseconds=1))  # 시간대 비교 없이 숫자로
 FEE_MAKER = float(os.environ.get("FEE_MAKER", "0.0002"))
 FEE_TAKER = float(os.environ.get("FEE_TAKER", "0.0005"))
 
@@ -73,6 +74,8 @@ def fetch_ohlcv(exchange, symbol, days):
             break
         since = rows[-1][0] + H1
         time.sleep(0.12)
+    if not rows_all:
+        raise RuntimeError(f"{symbol}: OKX에서 받은 데이터가 없어요")
     df = pd.DataFrame(rows_all, columns=["ts", "open", "high", "low", "close", "volume"])
     df = df.drop_duplicates("ts").sort_values("ts")
     df = df[df["ts"] + H1 <= exchange.milliseconds()].reset_index(drop=True)
@@ -221,7 +224,7 @@ def stats(tr, days):
     return {"n": len(R), "per_day": len(R) / days, "win": (R > 0).mean() * 100,
             "pf": R[R > 0].sum() / gl if gl > 0 else 99.0, "avgR": R.mean(),
             "long": (tr["dir"] > 0).mean(), "short": (tr["dir"] < 0).mean(),
-            "ret": (eq[-1] - 1) * 100, "mdd": ((peak - eq) / peak).max() * 100}
+            "ret": (eq[-1] - 1) * 100, "mdd": min(((peak - eq) / peak).max() * 100, 100.0)}
 
 
 def passes(s):
@@ -256,9 +259,12 @@ def main():
     common = set(raw[COIN]["dt"]) & set(raw[REF]["dt"])
     df = raw[COIN][raw[COIN]["dt"].isin(common)].reset_index(drop=True)
     ref = raw[REF][raw[REF]["dt"].isin(common)].reset_index(drop=True)
+    print(f"공통 구간: {len(df)}봉")
     if len(df) <= WARMUP + MAX_HOLD + 100:
-        raise SystemExit(f"데이터 부족 ({len(df)}봉)")
+        raise RuntimeError(f"데이터 부족: {COIN}·BTC 공통 구간이 {len(df)}봉뿐이에요 "
+                           f"(ADA {len(raw[COIN])}봉, BTC {len(raw[REF])}봉)")
 
+    print("지표 계산 중...")
     df = add_features(df)
     df = add_4h(df, df, "a")
     df["c4"], df["e504"] = df.pop("ac"), df.pop("ae50")
@@ -273,7 +279,7 @@ def main():
     valid_to = n - MAX_HOLD - 1
 
     dts = df["dt"]
-    split_i = int(np.searchsorted(dts.to_numpy(), SPLIT.to_datetime64()))
+    split_i = int((df["ts"].to_numpy() < SPLIT_MS).sum())
     days_all = (dts.iloc[valid_to] - dts.iloc[WARMUP]).total_seconds() / 86400
     days_is = (dts.iloc[min(split_i, valid_to)] - dts.iloc[WARMUP]).total_seconds() / 86400
     days_oos = max(days_all - days_is, 1)
@@ -345,4 +351,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import traceback
+    try:
+        main()
+    except BaseException as e:  # 실패 원인을 텔레그램으로 바로 받기
+        tb = traceback.format_exc()
+        print(tb)
+        send_telegram(f"⚠️ 백테스트 실패\n{type(e).__name__}: {e}\n\n{tb[-2500:]}")
+        raise
