@@ -1,359 +1,417 @@
+"""
+ADA 점수 전략 백테스트 (OKX 무기한 선물 1h, ccxt)
+
+[방향 점수]  ADA 4h 추세×2 + ADA 1h 추세 + BTC 4h 추세
+            + 다이버전스(1h·4h, 각 ±2) + 1h RSI 극단(±1)
+            → +4 이상이면 롱만, -4 이하면 숏만
+[전략 A]    수정 전: 1h 종가가 가장 가까운 저항(롱)/지지(숏)를 넘으면 시장가 진입
+[전략 B]    수정 후: A와 같되, 1h RSI가 극단(숏일 때 30 미만, 롱일 때 70 초과)이면
+            추격하지 않고 1h EMA20까지 되돌림이 오면 지정가 진입 (최대 12시간 대기)
+[청산]      손절 1 ATR(최소 0.3%) · +1.5%에서 절반, +3%에서 나머지 · 24시간 시간청산
+
+환경변수 (모두 선택)
+  DAYS=1825          백테스트 기간(일)
+  COINS=ADA          거래 코인, 여러 개면 ADA,SOL  (BTC는 항상 기준으로 받음)
+  RISK=0.02          거래당 계좌 위험 (2%)
+  COMPOUND=0         1이면 복리, 0이면 항상 $1,000 기준으로 포지션 계산
+  FEE_MAKER=0.0002 / FEE_TAKER=0.0005
+  TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID
+"""
 import os
 import time
-import requests
+
 import ccxt
 import numpy as np
 import pandas as pd
+import requests
 
-SYMBOLS = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "ADA/USDT:USDT"]
-MAX_LEV = np.array([15.0, 15.0, 10.0, 10.0])
-DAYS = 90
-FEE_RATE = 0.0002  # 바이비트 지정가(Maker) 편도 0.02%
+DAYS = int(os.environ.get("DAYS", "1825"))
+COINS = [c.strip().upper() for c in os.environ.get("COINS", "ADA").split(",") if c.strip()]
+REF = "BTC"
+RISK = float(os.environ.get("RISK", "0.02"))
+COMPOUND = os.environ.get("COMPOUND", "0") == "1"
+FEE_MAKER = float(os.environ.get("FEE_MAKER", "0.0002"))
+FEE_TAKER = float(os.environ.get("FEE_TAKER", "0.0005"))
+MAX_LEV = 10.0          # 레버리지 상한
+START_EQ = 1000.0
+
+SCORE_TH = 4            # 방향 점수 기준
+PULLBACK_WAIT = 12      # 되돌림 대기 (시간)
+TP1, TP2 = 0.015, 0.03  # 1차(절반), 2차(나머지) 목표
+SL_ATR, MIN_SL = 1.0, 0.003
+TIME_STOP = 24          # 시간청산 (시간)
+WARMUP = 24 * 60        # 지표 안정화용 앞 60일은 거래 안 함
+
+H1 = 3600_000
 
 
-def fetch_15m_ohlcv(exchange, symbol, days=90):
-    since = exchange.milliseconds() - days * 24 * 60 * 60 * 1000
-    all_rows = []
+def sym(c):
+    return f"{c}/USDT:USDT"
+
+
+# ═══════════════════════════ 데이터 ═══════════════════════════
+def fetch_ohlcv(exchange, symbol, days):
+    since = exchange.milliseconds() - (days + 60) * 24 * H1  # 안정화 60일 추가
+    rows_all = []
     while True:
-        rows = exchange.fetch_ohlcv(symbol, timeframe="15m", since=since, limit=100)
+        rows = None
+        for attempt in range(5):
+            try:
+                rows = exchange.fetch_ohlcv(symbol, timeframe="1h", since=since, limit=100)
+                break
+            except (ccxt.NetworkError, ccxt.ExchangeError) as e:
+                if attempt == 4:
+                    raise
+                print(f"  {symbol} 재시도 {attempt + 1}: {e}")
+                time.sleep(2 * (attempt + 1))
         if not rows:
             break
-        all_rows.extend(rows)
-        last_ts = rows[-1][0]
-        if last_ts <= since or len(rows) < 100:
+        rows_all.extend(rows)
+        if rows[-1][0] <= since or len(rows) < 100:
             break
-        since = last_ts + 15 * 60 * 1000
-        time.sleep(0.15)
+        since = rows[-1][0] + H1
+        time.sleep(0.12)
 
-    df = pd.DataFrame(all_rows, columns=["ts", "open", "high", "low", "close", "volume"])
-    df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
+    df = pd.DataFrame(rows_all, columns=["ts", "open", "high", "low", "close", "volume"])
+    df = df.drop_duplicates("ts").sort_values("ts")
+    df = df[df["ts"] + H1 <= exchange.milliseconds()].reset_index(drop=True)  # 진행 중인 봉 제외
     df["dt"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+    print(f"{symbol}: {len(df)}봉 ({df['dt'].iloc[0]:%Y-%m-%d} ~ {df['dt'].iloc[-1]:%Y-%m-%d})")
     return df
 
 
-def calc_rsi(series, period=14):
-    delta = series.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
+def to_4h(df):
+    g = df.set_index("dt").resample("4h")
+    d4 = g.agg({"open": "first", "high": "max", "low": "min", "close": "last"})
+    return d4[g["close"].count() == 4].dropna()  # 1h봉 4개가 다 있는 4h봉만
 
 
-def calc_atr(df, period=14):
-    tr = pd.concat(
-        [
-            df["high"] - df["low"],
-            (df["high"] - df["close"].shift(1)).abs(),
-            (df["low"] - df["close"].shift(1)).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    return tr.ewm(alpha=1 / period, adjust=False).mean()
+# ═══════════════════════════ 지표 ═══════════════════════════
+def ema(x, n):
+    out = np.full(len(x), np.nan)
+    if len(x) < n:
+        return out
+    e = x[:n].mean()
+    out[n - 1] = e
+    k = 2 / (n + 1)
+    for i in range(n, len(x)):
+        e = x[i] * k + e * (1 - k)
+        out[i] = e
+    return out
 
 
-def calc_adx(df, period=14):
-    up_move = df["high"].diff()
-    down_move = -df["low"].diff()
-    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-    atr = calc_atr(df, period)
-    plus_di = 100 * pd.Series(plus_dm, index=df.index).ewm(alpha=1 / period, adjust=False).mean() / atr
-    minus_di = 100 * pd.Series(minus_dm, index=df.index).ewm(alpha=1 / period, adjust=False).mean() / atr
-    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
-    return dx.ewm(alpha=1 / period, adjust=False).mean()
+def rsi(c, n=14):
+    out = np.full(len(c), np.nan)
+    if len(c) <= n:
+        return out
+    d = np.diff(c)
+    g, l = np.clip(d, 0, None), np.clip(-d, 0, None)
+    ag, al = g[:n].mean(), l[:n].mean()
+    f = lambda a, b: 100.0 if b == 0 else 100 - 100 / (1 + a / b)
+    out[n] = f(ag, al)
+    for i in range(n + 1, len(c)):
+        ag = (ag * (n - 1) + g[i - 1]) / n
+        al = (al * (n - 1) + l[i - 1]) / n
+        out[i] = f(ag, al)
+    return out
 
 
-def build_1h_features(raw_data):
-    dfs = {}
-    for sym in SYMBOLS:
-        raw = raw_data[sym]
-        df_1h = (
-            raw.set_index("dt")
-            .resample("1h")
-            .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
-            .dropna()
-        )
-        df_1h["e20_1"] = df_1h["close"].ewm(span=20, adjust=False).mean()
-        df_1h["e50_1"] = df_1h["close"].ewm(span=50, adjust=False).mean()
-        df_1h["adx_1"] = calc_adx(df_1h, 14)
-
-        df_4h = (
-            raw.set_index("dt")
-            .resample("4h")
-            .agg({"open": "first", "high": "max", "low": "min", "close": "last"})
-            .dropna()
-        )
-        df_4h["c4"] = df_4h["close"]
-        df_4h["e50_4"] = df_4h["close"].ewm(span=50, adjust=False).mean()
-
-        df = df_1h.reset_index()
-        s_4h = df_4h[["c4", "e50_4"]].shift(1).reset_index()
-        df = pd.merge_asof(df.sort_values("dt"), s_4h.sort_values("dt"), on="dt", direction="backward")
-
-        df["ema20"] = df["e20_1"]
-        df["ema50"] = df["e50_1"]
-        df["rsi"] = calc_rsi(df["close"], 14)
-        df["atr"] = calc_atr(df, 14)
-        df["atr_pct"] = df["atr"] / df["close"]
-
-        rsi_min = df["rsi"].rolling(14).min()
-        rsi_max = df["rsi"].rolling(14).max()
-        df["stoch_k"] = ((df["rsi"] - rsi_min) / (rsi_max - rsi_min).replace(0, np.nan) * 100).rolling(3).mean()
-
-        dfs[sym] = df.dropna().reset_index(drop=True)
-
-    common_dts = sorted(set.intersection(*(set(dfs[s]["dt"]) for s in SYMBOLS)))
-    aligned = {s: dfs[s][dfs[s]["dt"].isin(common_dts)].sort_values("dt").reset_index(drop=True) for s in SYMBOLS}
-    return aligned, pd.Series(common_dts)
+def atr(h, l, c, n=14):
+    out = np.full(len(c), np.nan)
+    if len(c) <= n:
+        return out
+    tr = np.maximum(h[1:] - l[1:], np.maximum(abs(h[1:] - c[:-1]), abs(l[1:] - c[:-1])))
+    a = tr[:n].mean()
+    out[n] = a
+    for i in range(n + 1, len(c)):
+        a = (a * (n - 1) + tr[i - 1]) / n
+        out[i] = a
+    return out
 
 
-def build_combo_matrices(aligned):
-    n = len(next(iter(aligned.values())))
-    sig1 = np.zeros((n, 4), dtype=np.int8)  # 1위: 1h EMA_StochRSI
-    sig2 = np.zeros((n, 4), dtype=np.int8)  # 2위: 1h Keltner_Pullback
-
-    for c_idx, sym in enumerate(SYMBOLS):
-        df = aligned[sym]
-        vol_ok = df["atr_pct"] >= 0.0038
-        up_tr = (df["c4"] > df["e50_4"]) & (df["e20_1"] > df["e50_1"]) & (df["adx_1"] >= 20)
-        dn_tr = (df["c4"] < df["e50_4"]) & (df["e20_1"] < df["e50_1"]) & (df["adx_1"] >= 20)
-
-        # 1위 전략 신호
-        pull_l = (df["low"] <= df["ema20"]) & (df["close"] > df["ema50"])
-        st_l = (df["stoch_k"].shift(1) <= 25) & (df["stoch_k"] > df["stoch_k"].shift(1))
-        l1 = (vol_ok & up_tr & pull_l & st_l & (df["close"] > df["open"])).fillna(False).to_numpy()
-
-        pull_s = (df["high"] >= df["ema20"]) & (df["close"] < df["ema50"])
-        st_s = (df["stoch_k"].shift(1) >= 75) & (df["stoch_k"] < df["stoch_k"].shift(1))
-        s1 = (vol_ok & dn_tr & pull_s & st_s & (df["close"] < df["open"])).fillna(False).to_numpy()
-
-        sig1[l1, c_idx] = 1
-        sig1[s1 & (~l1), c_idx] = -1
-
-        # 2위 전략 신호
-        kc_l = df["ema20"] - 1.5 * df["atr"]
-        kc_u = df["ema20"] + 1.5 * df["atr"]
-        l2 = (vol_ok & up_tr & (df["low"] <= kc_l) & (df["close"] > df["open"]) & (df["rsi"] < 48)).fillna(False).to_numpy()
-        s2 = (vol_ok & dn_tr & (df["high"] >= kc_u) & (df["close"] < df["open"]) & (df["rsi"] > 52)).fillna(False).to_numpy()
-
-        sig2[l2, c_idx] = 1
-        sig2[s2 & (~l2), c_idx] = -1
-
-    # 조합 ①: 종목별 맞춤 배분 (BTC·ETH -> #2 [2.2/2.0], SOL·ADA -> #1 [2.5/2.5])
-    c1_sig = np.zeros((n, 4), dtype=np.int8)
-    c1_tp = np.zeros((n, 4))
-    c1_sl = np.zeros((n, 4))
-    c1_sig[:, :2] = sig2[:, :2]
-    c1_tp[:, :2] = 2.2
-    c1_sl[:, :2] = 2.0
-    c1_sig[:, 2:] = sig1[:, 2:]
-    c1_tp[:, 2:] = 2.5
-    c1_sl[:, 2:] = 2.5
-
-    # 조합 ②: OR 병행 (#2 우선, 미발생 시 #1 적용) + 리스크 3.5%
-    c2_sig = np.where(sig2 != 0, sig2, sig1)
-    c2_tp = np.where(sig2 != 0, 2.2, 2.5)
-    c2_sl = np.where(sig2 != 0, 2.0, 2.5)
-
-    # 조합 ③: AND 교집합 (두 신호 동시 일치 시 진입) + 리스크 5.5%
-    c3_sig = np.where((sig1 != 0) & (sig1 == sig2), sig1, 0)
-    c3_tp = np.full((n, 4), 2.35)
-    c3_sl = np.full((n, 4), 2.25)
-
-    return [
-        ("조합① 종목맞춤 (BTC·ETH=#2 / SOL·ADA=#1)", c1_sig, c1_tp, c1_sl, 0.055),
-        ("조합② OR병행 + 리스크 3.5% 축소", c2_sig, c2_tp, c2_sl, 0.035),
-        ("조합③ AND교집합 (동시일치 진입)", c3_sig, c3_tp, c3_sl, 0.055),
-    ]
+def pivots(v, kind, left, right):
+    idx = []
+    for i in range(left, len(v) - right):
+        w = v[i - left:i + right + 1]
+        if (kind == "low" and v[i] == w.min()) or (kind == "high" and v[i] == w.max()):
+            if not idx or i - idx[-1] > 1:
+                idx.append(i)
+    return np.array(idx, dtype=int)
 
 
-def simulate_combo(high, low, close, atr, day_arr, sig_mat, tp_mat, sl_mat, risk_pct, record_trades=False):
-    n = len(close)
-    equity = 1000.0
-    peak = 1000.0
-    max_dd = 0.0
+class TF:
+    """한 타임프레임의 추세 점수·다이버전스·스윙 고저점. 시점 i에 확정된 정보만 사용."""
 
-    active = np.zeros(4, dtype=bool)
-    p_side = np.zeros(4, dtype=np.int8)
-    p_entry = np.zeros(4)
-    p_sl = np.zeros(4)
-    p_tp = np.zeros(4)
-    p_notional = np.zeros(4)
-    p_efee = np.zeros(4)
-    p_bars = np.zeros(4, dtype=np.int32)
+    def __init__(self, df):
+        self.dt = df["dt"].to_numpy() if "dt" in df else df.index.to_numpy()
+        self.o, self.h, self.l, self.c = (df[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close"))
+        self.e20, self.e50, self.e200 = ema(self.c, 20), ema(self.c, 50), ema(self.c, 200)
+        self.rsi = rsi(self.c)
+        self.atr = atr(self.h, self.l, self.c)
+        self.pl3, self.ph3 = pivots(self.l, "low", 3, 3), pivots(self.h, "high", 3, 3)
+        self.pl2, self.ph2 = pivots(self.l, "low", 2, 2), pivots(self.h, "high", 2, 2)
+        self.score = np.array([self._trend(i) for i in range(len(self.c))])
 
-    cur_day = -1
-    day_start = 1000.0
-    day_locked = False
+    def _trend(self, i):
+        if i < 55 or np.isnan(self.e50[i]) or np.isnan(self.atr[i]):
+            return np.nan
+        slope = (self.e20[i] - self.e20[i - 5]) / 5 / self.atr[i]  # ATR로 나눈 EMA20 기울기
+        s = (1 if self.c[i] > self.e50[i] else -1) + (1 if self.e20[i] > self.e50[i] else -1)
+        if not np.isnan(self.e200[i]):
+            s += 1 if self.e50[i] > self.e200[i] else -1
+        if abs(slope) >= 0.05:
+            s += 1 if slope > 0 else -1
+        return max(-3, min(3, round(s * 3 / 4)))
 
-    wins = 0
-    losses = 0
-    gross_win = 0.0
-    gross_loss = 0.0
-    coin_wins = np.zeros(4, dtype=np.int32)
-    coin_losses = np.zeros(4, dtype=np.int32)
-    coin_pnl = np.zeros(4)
-    trade_logs = []
+    @staticmethod
+    def _recent(piv, i, right, lookback):
+        hi = np.searchsorted(piv, i - right, side="right")  # 오른쪽 봉이 다 나온 피벗만
+        lo = np.searchsorted(piv, i - lookback + 1, side="left")
+        return piv[lo:hi]
 
-    for t in range(n):
-        d = day_arr[t]
-        if d != cur_day:
-            cur_day = d
-            day_start = equity
-            day_locked = False
+    def divergence(self, i, lookback):
+        d = 0
+        pl = [k for k in self._recent(self.pl3, i, 3, lookback) if not np.isnan(self.rsi[k])]
+        if len(pl) >= 2 and self.l[pl[-1]] < self.l[pl[-2]] and self.rsi[pl[-1]] > self.rsi[pl[-2]]:
+            d += 1  # 상승 다이버전스
+        ph = [k for k in self._recent(self.ph3, i, 3, lookback) if not np.isnan(self.rsi[k])]
+        if len(ph) >= 2 and self.h[ph[-1]] > self.h[ph[-2]] and self.rsi[ph[-1]] < self.rsi[ph[-2]]:
+            d -= 1  # 하락 다이버전스
+        return d
 
-        for c in range(4):
-            if not active[c]:
-                continue
-            p_bars[c] += 1
-            s = p_side[c]
-            exit_p = 0.0
-            if s == 1:
-                if low[t, c] <= p_sl[c]:
-                    exit_p = p_sl[c]
-                elif high[t, c] >= p_tp[c]:
-                    exit_p = p_tp[c]
-                elif p_bars[c] >= 48:
-                    exit_p = close[t, c]
+    def swing(self, i, lookback):
+        return (self.h[self._recent(self.ph2, i, 2, lookback - 2)],
+                self.l[self._recent(self.pl2, i, 2, lookback - 2)])
+
+
+def map_closed_4h(dt_1h, idx_4h):
+    """1h봉이 마감된 시점에 이미 마감된 4h봉의 인덱스"""
+    pos = {t: k for k, t in enumerate(idx_4h)}
+    key = (pd.Series(dt_1h) + pd.Timedelta(hours=1)).dt.floor("4h") - pd.Timedelta(hours=4)
+    return [pos.get(t) for t in key]
+
+
+# ═══════════════════════════ 신호 ═══════════════════════════
+def build_signals(df1, ref1):
+    """한 코인의 신호. 반환: sig_a, sig_b, ent_b(지정가 체결가, NaN=종가 시장가), kind_b, score"""
+    a1 = TF(df1)
+    d4, r4 = to_4h(df1), to_4h(ref1)
+    a4, b4 = TF(d4), TF(r4)
+    m4, mb = map_closed_4h(df1["dt"], d4.index), map_closed_4h(df1["dt"], r4.index)
+
+    n = len(df1)
+    score, res, sup = np.full(n, np.nan), np.full(n, np.nan), np.full(n, np.nan)
+    for i in range(n):
+        k, kb = m4[i], mb[i]
+        if k is None or kb is None or np.isnan(a1.score[i]) or np.isnan(a4.score[k]) or np.isnan(b4.score[kb]):
+            continue
+        s = a4.score[k] * 2 + a1.score[i] + b4.score[kb]
+        s += a1.divergence(i, 48) * 2 + a4.divergence(k, 40) * 2
+        r = a1.rsi[i]
+        s += 1 if r < 30 else (-1 if r > 70 else 0)
+        score[i] = s
+        h1, l1 = a1.swing(i, 72)
+        h4, l4 = a4.swing(k, 60)
+        highs, lows = np.concatenate([h1, h4]), np.concatenate([l1, l4])
+        above, below = highs[highs > a1.c[i] * 1.001], lows[lows < a1.c[i] * 0.999]
+        res[i] = above.min() if len(above) else np.nan
+        sup[i] = below.max() if len(below) else np.nan
+
+    sig_a = np.zeros(n, dtype=np.int8)
+    sig_b = np.zeros(n, dtype=np.int8)
+    ent_b = np.full(n, np.nan)
+    kind_b = np.array([""] * n, dtype=object)
+    armed, exp = 0, -1
+
+    for i in range(1, n):
+        sp = score[i - 1]
+        if armed:  # B: 되돌림 대기 주문
+            same = not np.isnan(sp) and (sp >= SCORE_TH if armed > 0 else sp <= -SCORE_TH)
+            if not same or i > exp:
+                armed = 0
             else:
-                if high[t, c] >= p_sl[c]:
-                    exit_p = p_sl[c]
-                elif low[t, c] <= p_tp[c]:
-                    exit_p = p_tp[c]
-                elif p_bars[c] >= 48:
-                    exit_p = close[t, c]
+                lvl = a1.e20[i - 1]
+                if (armed < 0 and a1.h[i] >= lvl) or (armed > 0 and a1.l[i] <= lvl):
+                    sig_b[i] = armed
+                    ent_b[i] = max(a1.o[i], lvl) if armed < 0 else min(a1.o[i], lvl)
+                    kind_b[i] = "되돌림"
+                    armed = 0
 
-            if exit_p > 0.0:
-                pnl_pct = (exit_p - p_entry[c]) / p_entry[c] if s == 1 else (p_entry[c] - exit_p) / p_entry[c]
-                gpnl = p_notional[c] * pnl_pct
-                xfee = p_notional[c] * FEE_RATE
-                net = gpnl - xfee - p_efee[c]
-                equity += gpnl - xfee
-                active[c] = False
+        s = score[i]
+        if np.isnan(s) or np.isnan(sp):
+            continue
+        bias = 1 if s >= SCORE_TH else (-1 if s <= -SCORE_TH else 0)
+        if bias == 0:
+            continue
+        lvl = res[i - 1] if bias > 0 else sup[i - 1]
+        brk = not np.isnan(lvl) and ((bias > 0 and a1.c[i] > lvl) or (bias < 0 and a1.c[i] < lvl))
+        if brk:
+            sig_a[i] = bias
+        extreme = (bias < 0 and a1.rsi[i] < 30) or (bias > 0 and a1.rsi[i] > 70)
+        if extreme:
+            if not armed and sig_b[i] == 0:
+                armed, exp = bias, i + PULLBACK_WAIT
+        elif brk and sig_b[i] == 0:
+            sig_b[i], kind_b[i] = bias, "돌파"
+            armed = 0
 
-                coin_pnl[c] += net
-                if net > 0:
-                    wins += 1
-                    coin_wins[c] += 1
-                    gross_win += net
-                else:
-                    losses += 1
-                    coin_losses[c] += 1
-                    gross_loss += abs(net)
+    kind_a = np.where(sig_a != 0, "돌파", "")
+    return {"A": (sig_a, np.full(n, np.nan), kind_a), "B": (sig_b, ent_b, kind_b)}, score
 
-                if record_trades:
-                    trade_logs.append({
-                        "bar": t,
-                        "symbol": SYMBOLS[c],
-                        "side": "LONG" if s == 1 else "SHORT",
-                        "pnl": round(net, 2),
-                        "equity": round(equity, 2),
-                    })
 
-                if equity > peak:
-                    peak = equity
-                dd = (peak - equity) / peak * 100.0
-                if dd > max_dd:
-                    max_dd = dd
+# ═══════════════════════════ 시뮬레이션 ═══════════════════════════
+def simulate(data, sigs, name):
+    """data: {coin: (dt, o, h, l, c, atr)} 같은 시간축 / sigs: {coin: (sig, ent, kind)}"""
+    coins = list(data)
+    n = len(data[coins[0]][0])
+    equity = peak = START_EQ
+    max_dd = 0.0
+    pos = {}
+    trades = []
 
-                d_ret = (equity - day_start) / day_start
-                if d_ret >= 0.12 or d_ret <= -0.09:
-                    day_locked = True
+    def close(c, t, px, fee, why):
+        nonlocal equity, peak, max_dd
+        p = pos.pop(c)
+        left = 0.5 if p["half"] else 1.0
+        g = p["notional"] * left * (px - p["entry"]) / p["entry"] * p["side"]
+        f = p["notional"] * left * fee
+        equity += g - f
+        net = g - f + p["part"] - p["efee"]
+        peak = max(peak, equity)
+        max_dd = max(max_dd, (peak - equity) / peak * 100)
+        dt = data[c][0]
+        trades.append({"전략": name, "코인": c, "진입": str(dt[p["t"]])[:16], "청산": str(dt[t])[:16],
+                       "방향": "롱" if p["side"] > 0 else "숏", "유형": p["kind"],
+                       "진입가": round(p["entry"], 6), "청산가": round(px, 6), "사유": why,
+                       "손절폭%": round(p["sl_pct"] * 100, 3), "손익$": round(net, 2),
+                       "R": round(net / p["risk_usd"], 3), "잔고$": round(equity, 2)})
 
-        if not day_locked and equity > 50.0 and active.sum() < 2:
-            for c in range(4):
-                if active[c] or active.sum() >= 2:
-                    continue
-                sig = sig_mat[t, c]
-                if sig != 0:
-                    ent = close[t, c]
-                    sl_dist = sl_mat[t, c] * atr[t, c]
-                    tp_dist = tp_mat[t, c] * atr[t, c]
-                    sl_pct = sl_dist / ent
-                    if sl_pct <= 1e-6:
-                        continue
-                    notional = min((equity * risk_pct) / sl_pct, equity * MAX_LEV[c] * 0.5)
-                    efee = notional * FEE_RATE
-                    equity -= efee
+    for t in range(WARMUP, n):
+        for c in list(pos):
+            _, o, h, l, cl, _ = data[c]
+            p = pos[c]
+            s = p["side"]
+            p["bars"] += 1
+            if (l[t] <= p["sl"]) if s > 0 else (h[t] >= p["sl"]):  # 손절 우선(보수적)
+                close(c, t, p["sl"], FEE_TAKER, "손절")
+                continue
+            if not p["half"] and ((h[t] >= p["tp1"]) if s > 0 else (l[t] <= p["tp1"])):
+                half = p["notional"] * 0.5
+                g = half * (p["tp1"] - p["entry"]) / p["entry"] * s - half * FEE_MAKER
+                equity += g
+                p["part"], p["half"] = g, True
+            if (h[t] >= p["tp2"]) if s > 0 else (l[t] <= p["tp2"]):
+                close(c, t, p["tp2"], FEE_MAKER, "목표2")
+            elif p["bars"] >= TIME_STOP:
+                close(c, t, cl[t], FEE_TAKER, "시간")
 
-                    active[c] = True
-                    p_side[c] = sig
-                    p_entry[c] = ent
-                    p_sl[c] = ent - sl_dist if sig == 1 else ent + sl_dist
-                    p_tp[c] = ent + tp_dist if sig == 1 else ent - tp_dist
-                    p_notional[c] = notional
-                    p_efee[c] = efee
-                    p_bars[c] = 0
+        for c in coins:
+            if c in pos:
+                continue
+            sig, ent, kind = sigs[c]
+            if sig[t] == 0:
+                continue
+            _, o, h, l, cl, at = data[c]
+            limit = not np.isnan(ent[t])
+            px = ent[t] if limit else cl[t]
+            sl_pct = max(SL_ATR * at[t] / px, MIN_SL)
+            base = equity if COMPOUND else min(equity, START_EQ)
+            if base <= 50:
+                continue
+            notional = min(base * RISK / sl_pct, base * MAX_LEV)
+            efee = notional * (FEE_MAKER if limit else FEE_TAKER)
+            equity -= efee
+            s = int(sig[t])
+            pos[c] = {"side": s, "entry": px, "notional": notional, "efee": efee, "t": t, "bars": 0,
+                      "sl": px * (1 - s * sl_pct), "tp1": px * (1 + s * TP1), "tp2": px * (1 + s * TP2),
+                      "half": False, "part": 0.0, "kind": kind[t], "sl_pct": sl_pct,
+                      "risk_usd": notional * sl_pct}
+            # 지정가가 봉 중간에 체결됐는데 같은 봉에서 손절가도 건드렸으면 손절 처리
+            if limit and ((l[t] <= pos[c]["sl"]) if s > 0 else (h[t] >= pos[c]["sl"])):
+                close(c, t, pos[c]["sl"], FEE_TAKER, "손절")
 
-    total_trades = wins + losses
-    win_rate = (wins / total_trades * 100.0) if total_trades > 0 else 0.0
-    ret_pct = (equity - 1000.0) / 1000.0 * 100.0
-    pf = (gross_win / gross_loss) if gross_loss > 0 else 99.0
+    return trades, equity, max_dd
 
-    return {
-        "trades": total_trades,
-        "win_rate": round(win_rate, 2),
-        "ret_pct": round(ret_pct, 2),
-        "mdd_pct": round(max_dd, 2),
-        "pf": round(pf, 2),
-        "coin_wins": coin_wins,
-        "coin_losses": coin_losses,
-        "coin_pnl": coin_pnl,
-        "logs": trade_logs,
-    }
+
+# ═══════════════════════════ 리포트 ═══════════════════════════
+def summarize(tr, final_eq=None, mdd=None):
+    if tr.empty:
+        return "거래 없음"
+    w = tr[tr["손익$"] > 0]
+    gl = -tr.loc[tr["손익$"] <= 0, "손익$"].sum()
+    pf = w["손익$"].sum() / gl if gl > 0 else float("inf")
+    s = f"{len(tr)}회 · 승률 {len(w) / len(tr) * 100:.1f}% · PF {pf:.2f} · 평균 {tr['R'].mean():+.2f}R"
+    if final_eq is not None:
+        s += f"\n   누적 {(final_eq / START_EQ - 1) * 100:+,.1f}% · MDD {mdd:.1f}%"
+    return s
+
+
+def report(results, period):
+    L = [f"🧪 점수 전략 백테스트 · {', '.join(COINS)} ({period})",
+         f"거래당 위험 {RISK * 100:.1f}% · {'복리' if COMPOUND else '단리($1,000 기준)'} · "
+         f"수수료 M {FEE_MAKER * 100:.2f}% / T {FEE_TAKER * 100:.2f}%", ""]
+    for name, (tr, eq, mdd) in results.items():
+        L.append(f"▶ {name}")
+        L.append("   " + summarize(tr, eq, mdd))
+        if tr.empty:
+            L.append("")
+            continue
+        for col in ("방향", "유형", "코인"):
+            if tr[col].nunique() > 1:
+                for v, g in tr.groupby(col):
+                    L.append(f"   └ {v}: {summarize(g)}")
+        L.append("   청산사유 " + " · ".join(f"{k} {v}" for k, v in tr["사유"].value_counts().items()))
+        yl = []
+        for y, g in tr.groupby(tr["청산"].str[:4]):
+            start = g["잔고$"].iloc[0] - g["손익$"].iloc[0]
+            yl.append(f"{y} {(g['잔고$'].iloc[-1] / start - 1) * 100:+.0f}%")
+        L.append("   연도별 " + " | ".join(yl))
+        L.append("")
+    L.append("※ 펀딩비는 반영 안 됨. 과거 성적은 미래를 보장하지 않아요.")
+    return "\n".join(L)
 
 
 def send_telegram(text):
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
+    token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat:
         print("Telegram secrets not found.")
         return
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    requests.post(url, json={"chat_id": chat_id, "text": text}, timeout=15)
+    for k in range(0, len(text), 3900):
+        requests.post(url, json={"chat_id": chat, "text": text[k:k + 3900]}, timeout=15)
 
 
 def main():
     exchange = ccxt.okx({"enableRateLimit": True})
-    raw_data = {sym: fetch_15m_ohlcv(exchange, sym, days=DAYS) for sym in SYMBOLS}
+    raw = {c: fetch_ohlcv(exchange, sym(c), DAYS) for c in dict.fromkeys(COINS + [REF])}
 
-    aligned, dts = build_1h_features(raw_data)
-    high = np.column_stack([aligned[s]["high"].to_numpy() for s in SYMBOLS])
-    low = np.column_stack([aligned[s]["low"].to_numpy() for s in SYMBOLS])
-    close = np.column_stack([aligned[s]["close"].to_numpy() for s in SYMBOLS])
-    atr = np.column_stack([aligned[s]["atr"].to_numpy() for s in SYMBOLS])
-    day_arr = (dts.dt.dayofyear + dts.dt.year * 1000).to_numpy()
+    # 모든 코인을 같은 시간축으로 맞춤
+    common = sorted(set.intersection(*(set(raw[c]["dt"]) for c in raw)))
+    raw = {c: df[df["dt"].isin(common)].reset_index(drop=True) for c, df in raw.items()}
+    if len(common) <= WARMUP + 100:
+        raise SystemExit(f"데이터가 부족해요 ({len(common)}봉)")
 
-    combos = build_combo_matrices(aligned)
-    results = []
+    data, sig_by = {}, {"A": {}, "B": {}}
+    for c in COINS:
+        df = raw[c]
+        sigs, _ = build_signals(df, raw[REF])
+        h, l, cl = (df[k].to_numpy(dtype=float) for k in ("high", "low", "close"))
+        data[c] = (df["dt"].dt.strftime("%Y-%m-%d %H:%M").to_numpy(), df["open"].to_numpy(dtype=float),
+                   h, l, cl, atr(h, l, cl))
+        for k in ("A", "B"):
+            sig_by[k][c] = sigs[k]
 
-    for label, sig_m, tp_m, sl_m, r_pct in combos:
-        res = simulate_combo(high, low, close, atr, day_arr, sig_m, tp_m, sl_m, r_pct, record_trades=True)
-        res["label"] = label
-        results.append(res)
+    results = {}
+    for k, name in (("A", "A 수정 전 (돌파만)"), ("B", "B 수정 후 (RSI 극단 → 되돌림)")):
+        tr, eq, mdd = simulate(data, sig_by[k], k)
+        results[name] = (pd.DataFrame(tr), eq, mdd)
 
-    best = max(results, key=lambda x: x["ret_pct"])
-    if best["logs"]:
-        pd.DataFrame(best["logs"]).to_csv("backtest_trades.csv", index=False)
+    all_tr = pd.concat([v[0] for v in results.values()], ignore_index=True)
+    if not all_tr.empty:
+        all_tr.to_csv("backtest_trades.csv", index=False, encoding="utf-8-sig")
 
-    lines = [f"🔀 1·2위 전략 3가지 조합 비교 ({DAYS}일 통합계좌)"]
-    for r in results:
-        lines.append(
-            f"▶ {r['label']}\n"
-            f"   {r['trades']}회 | 승률 {r['win_rate']}% | 누적 {r['ret_pct']}% | MDD {r['mdd_pct']}% | PF {r['pf']}"
-        )
-
-    lines.append("──────────────")
-    lines.append(f"📌 최고 수익({best['label'].split()[0]}) 종목별 성과:")
-    for i, sym in enumerate(SYMBOLS):
-        w = best["coin_wins"][i]
-        lo = best["coin_losses"][i]
-        tot = w + lo
-        wr = round(w / tot * 100, 1) if tot > 0 else 0.0
-        pnl = round(best["coin_pnl"][i], 1)
-        lines.append(f"- {sym.split('/')[0]}: {tot}회 (승률 {wr}%, 순손익 {pnl}$)")
-
-    msg = "\n".join(lines)
+    period = f"{str(common[WARMUP])[:10]} ~ {str(common[-1])[:10]}"
+    msg = report(results, period)
     print(msg)
     send_telegram(msg)
 
