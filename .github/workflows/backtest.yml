@@ -1,31 +1,27 @@
-name: Strategy Backtest
+name: Keyword Research
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '17 23 * * 0'   # 매주 월요일 오전 8:17 (한국시간)
 
 jobs:
   backtest:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Install dependencies
-        run: pip install ccxt pandas numpy requests
-
-      - name: Run backtest
+      - run: pip install requests
+      - name: Run keyword research
         env:
+          NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
+          NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python backtest.py
-
-      - name: Upload trade log CSV
-        if: always()
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: backtest-results
